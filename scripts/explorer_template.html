@@ -1,0 +1,634 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flight prediction explorer</title>
+<style>
+  :root { --bg:#f5f3ee; --panel:#fbfaf7; --text:#2b2b28; --muted:#6f6e68; --line:#dedbd2; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--text); background:var(--bg); display:flex; flex-direction:column; }
+  header { padding:8px 14px; border-bottom:1px solid var(--line); background:var(--panel); display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; font-weight:600; }
+  header span { color:var(--muted); font-size:12px; }
+  main { flex:1; display:flex; min-height:0; }
+  #map_wrap { flex:1; position:relative; min-width:0; }
+  #map_canvas { width:100%; height:100%; display:block; cursor:grab; }
+  #map_canvas.dragging { cursor:grabbing; }
+  #tooltip { position:absolute; pointer-events:none; background:rgba(43,43,40,.92); color:#fff; font-size:12px; padding:4px 7px; border-radius:4px; display:none; white-space:nowrap; z-index:2; }
+  #side_panel { width:390px; border-left:1px solid var(--line); background:var(--panel); padding:12px 14px; overflow-y:auto; font-size:13px; }
+  #side_panel h2 { font-size:15px; margin:0 0 6px; font-weight:600; }
+  #side_panel h3 { font-size:12px; margin:14px 0 4px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .badge { display:inline-block; font-size:11px; padding:1px 7px; border-radius:10px; margin-left:6px; vertical-align:middle; }
+  .badge.test { background:#dcebdc; color:#2f5d3a; }
+  .badge.training { background:#ebe9e2; color:#55554f; }
+  .note { color:var(--muted); font-size:12px; line-height:1.45; margin:6px 0; }
+  canvas.chart { width:100%; display:block; }
+  table { border-collapse:collapse; width:100%; font-size:12px; margin-top:4px; }
+  th, td { padding:3px 5px; text-align:right; border-bottom:1px solid #ece9e1; }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--muted); font-weight:600; }
+  td.good { color:#3f7a4c; font-weight:600; }
+  td.bad { color:#a8452d; font-weight:600; }
+  footer { border-top:1px solid var(--line); background:var(--panel); padding:8px 14px; display:flex; align-items:center; gap:12px; }
+  footer button { font-size:13px; padding:5px 14px; border:1px solid var(--line); background:var(--panel); border-radius:6px; cursor:pointer; min-width:70px; }
+  footer button:hover { background:#efece4; }
+  #time_slider { flex:1; accent-color:#35566f; }
+  #clock_label { font-variant-numeric:tabular-nums; min-width:92px; font-size:14px; font-weight:600; }
+  footer select { font-size:12px; padding:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Flight prediction explorer</h1>
+  <span id="subtitle"></span>
+</header>
+<main>
+  <div id="map_wrap"><canvas id="map_canvas"></canvas><div id="tooltip"></div></div>
+  <aside id="side_panel"></aside>
+</main>
+<footer>
+  <button id="play_button">Play</button>
+  <input type="range" id="time_slider" min="0" value="0" step="1">
+  <span id="clock_label"></span>
+  <label style="font-size:12px;color:#6f6e68">Speed
+    <select id="speed_select"><option value="1">1 min/s</option><option value="2" selected>2 min/s</option><option value="4">4 min/s</option><option value="8">8 min/s</option></select>
+  </label>
+</footer>
+<script>const flight_data = __flight_data__;</script>
+<script>
+(function () {
+"use strict";
+
+var horizons = flight_data.horizons;
+var window_start_s = flight_data.window_start_s;
+var window_minutes = flight_data.window_minutes;
+var colors = { past: "#35566f", truth: "#4f8a5b", physics: "#8b9097", model: "#c4573a", test: "#3f7f73", training: "#b9b7ae" };
+
+// Position of each number inside one prediction (the page receives them as a plain list).
+var field = {
+  physics_lat: 0, physics_lon: 1, physics_alt: 2,
+  model_lat: 3, model_lon: 4, model_alt: 5,
+  physics_error_nm: 6, model_error_nm: 7,
+  physics_alt_error_ft: 8, model_alt_error_ft: 9
+};
+
+var segments = flight_data.segments.map(function (item) {
+  var prediction_index = new Map();
+  (item.prediction_times_s || []).forEach(function (time_s, index) { prediction_index.set(time_s, index); });
+  return {
+    id: item.id, icao: item.icao, is_test: item.is_test,
+    times_s: item.times_s, lats: item.lats, lons: item.lons, alts_ft: item.alts_ft,
+    prediction_times_s: item.prediction_times_s || [],
+    predictions: item.predictions || [],
+    prediction_index: prediction_index
+  };
+});
+var segment_by_id = new Map(segments.map(function (segment) { return [segment.id, segment]; }));
+
+var current_time_s = 0;
+var selected_id = null;
+var is_playing = false;
+var play_timer = null;
+
+var map_canvas = document.getElementById("map_canvas");
+var map_ctx = map_canvas.getContext("2d");
+var tooltip = document.getElementById("tooltip");
+var side_panel = document.getElementById("side_panel");
+var time_slider = document.getElementById("time_slider");
+var clock_label = document.getElementById("clock_label");
+var play_button = document.getElementById("play_button");
+var speed_select = document.getElementById("speed_select");
+
+var map_width = 0, map_height = 0, pixel_ratio = 1;
+var view = { center_lon: 0, center_lat: 0, pixels_per_degree: 100 };
+var drag_state = null;
+var visible_aircraft = [];
+
+function format_number(value, decimals) {
+  return (value === null || value === undefined || isNaN(value)) ? "-" : value.toFixed(decimals);
+}
+
+// Position of an aircraft at a given time (linear interpolation between its stored points).
+function position_at(segment, time_s) {
+  var times = segment.times_s, count = times.length;
+  if (count === 0 || time_s < times[0] || time_s > times[count - 1]) return null;
+  var low = 0, high = count - 1;
+  while (high - low > 1) {
+    var middle = (low + high) >> 1;
+    if (times[middle] <= time_s) low = middle; else high = middle;
+  }
+  var span = times[high] - times[low];
+  var share = span > 0 ? (time_s - times[low]) / span : 0;
+  return {
+    lat: segment.lats[low] + share * (segment.lats[high] - segment.lats[low]),
+    lon: segment.lons[low] + share * (segment.lons[high] - segment.lons[low]),
+    alt: segment.alts_ft[low] + share * (segment.alts_ft[high] - segment.alts_ft[low])
+  };
+}
+
+// The predictions made at exactly this time, one entry per horizon (or null when missing).
+function prediction_at(segment, time_s) {
+  var index = segment.prediction_index.get(time_s);
+  return index === undefined ? null : segment.predictions[index];
+}
+
+function cos_center_lat() { return Math.cos(view.center_lat * Math.PI / 180); }
+function to_screen(lon, lat) {
+  return [
+    map_width / 2 + (lon - view.center_lon) * cos_center_lat() * view.pixels_per_degree,
+    map_height / 2 - (lat - view.center_lat) * view.pixels_per_degree
+  ];
+}
+function to_geo(x, y) {
+  return [
+    view.center_lon + (x - map_width / 2) / (cos_center_lat() * view.pixels_per_degree),
+    view.center_lat - (y - map_height / 2) / view.pixels_per_degree
+  ];
+}
+
+function fit_view() {
+  var box = flight_data.map_box;
+  view.center_lat = (box.lat_min + box.lat_max) / 2;
+  view.center_lon = (box.lon_min + box.lon_max) / 2;
+  var fit_x = map_width / ((box.lon_max - box.lon_min) * cos_center_lat());
+  var fit_y = map_height / (box.lat_max - box.lat_min);
+  view.pixels_per_degree = 0.94 * Math.min(fit_x, fit_y);
+}
+
+function resize_canvas() {
+  var rect = map_canvas.getBoundingClientRect();
+  pixel_ratio = window.devicePixelRatio || 1;
+  map_canvas.width = Math.round(rect.width * pixel_ratio);
+  map_canvas.height = Math.round(rect.height * pixel_ratio);
+  map_width = rect.width;
+  map_height = rect.height;
+  map_ctx.setTransform(pixel_ratio, 0, 0, pixel_ratio, 0, 0);
+}
+
+function clock_text() {
+  return new Date((window_start_s + current_time_s) * 1000).toISOString().slice(11, 16) + " UTC";
+}
+
+function draw_grid() {
+  var top_left = to_geo(0, 0), bottom_right = to_geo(map_width, map_height);
+  var step = view.pixels_per_degree > 260 ? 0.5 : (view.pixels_per_degree > 90 ? 1 : 2);
+  map_ctx.strokeStyle = "rgba(70,80,90,.10)"; map_ctx.lineWidth = 1;
+  map_ctx.fillStyle = "rgba(70,80,90,.55)"; map_ctx.font = "10px system-ui, sans-serif";
+  var first_lon = Math.ceil(top_left[0] / step) * step, first_lat = Math.ceil(bottom_right[1] / step) * step;
+  var lon, lat;
+  map_ctx.beginPath();
+  for (lon = first_lon; lon <= bottom_right[0]; lon += step) {
+    var x = to_screen(lon, view.center_lat)[0];
+    map_ctx.moveTo(x, 0); map_ctx.lineTo(x, map_height);
+  }
+  for (lat = first_lat; lat <= top_left[1]; lat += step) {
+    var y = to_screen(view.center_lon, lat)[1];
+    map_ctx.moveTo(0, y); map_ctx.lineTo(map_width, y);
+  }
+  map_ctx.stroke();
+  var decimals = step < 1 ? 1 : 0;
+  for (lon = first_lon; lon <= bottom_right[0]; lon += step) {
+    map_ctx.fillText(lon.toFixed(decimals) + "\u00b0", to_screen(lon, view.center_lat)[0] + 3, map_height - 4);
+  }
+  for (lat = first_lat; lat <= top_left[1]; lat += step) {
+    map_ctx.fillText(lat.toFixed(decimals) + "\u00b0", 4, to_screen(view.center_lon, lat)[1] - 3);
+  }
+}
+
+function draw_land() {
+  if (!flight_data.land || !flight_data.land.length) return;
+  map_ctx.fillStyle = "#f4f2ec";
+  map_ctx.beginPath();
+  flight_data.land.forEach(function (polygon) {
+    polygon.forEach(function (ring) {
+      for (var i = 0; i < ring.length; i++) {
+        var point = to_screen(ring[i][0], ring[i][1]);
+        if (i === 0) map_ctx.moveTo(point[0], point[1]); else map_ctx.lineTo(point[0], point[1]);
+      }
+      map_ctx.closePath();
+    });
+  });
+  map_ctx.fill("evenodd");
+}
+
+function draw_coastline() {
+  if (!flight_data.coastline || !flight_data.coastline.length) return;
+  map_ctx.strokeStyle = "#8fa3b0"; map_ctx.lineWidth = 1.3;
+  map_ctx.beginPath();
+  flight_data.coastline.forEach(function (line) {
+    for (var i = 0; i < line.length; i++) {
+      var point = to_screen(line[i][0], line[i][1]);
+      if (i === 0) map_ctx.moveTo(point[0], point[1]); else map_ctx.lineTo(point[0], point[1]);
+    }
+  });
+  map_ctx.stroke();
+}
+
+function draw_airports() {
+  flight_data.runways.forEach(function (runway) {
+    var start = to_screen(runway[0], runway[1]), end = to_screen(runway[2], runway[3]);
+    map_ctx.strokeStyle = runway[4] ? "#c4c2ba" : "#3d3d38";
+    map_ctx.lineWidth = Math.max(1.5, Math.min(4, view.pixels_per_degree / 120));
+    map_ctx.beginPath(); map_ctx.moveTo(start[0], start[1]); map_ctx.lineTo(end[0], end[1]); map_ctx.stroke();
+  });
+  map_ctx.font = "11px system-ui, sans-serif";
+  flight_data.airports.forEach(function (airport) {
+    var point = to_screen(airport.lon, airport.lat);
+    map_ctx.fillStyle = "#35352f";
+    map_ctx.beginPath();
+    map_ctx.moveTo(point[0], point[1] - 5); map_ctx.lineTo(point[0] - 4.5, point[1] + 3.5); map_ctx.lineTo(point[0] + 4.5, point[1] + 3.5);
+    map_ctx.closePath(); map_ctx.fill();
+    map_ctx.fillText(airport.code, point[0] + 7, point[1] + 3);
+  });
+}
+
+// A piece of the stored track, between two times.
+function draw_track_piece(segment, from_s, to_s, color, width) {
+  var start = position_at(segment, from_s), end = position_at(segment, to_s);
+  if (!start || !end) return;
+  var points = [start];
+  for (var i = 0; i < segment.times_s.length; i++) {
+    if (segment.times_s[i] > from_s && segment.times_s[i] < to_s) points.push({ lat: segment.lats[i], lon: segment.lons[i] });
+  }
+  points.push(end);
+  map_ctx.strokeStyle = color; map_ctx.lineWidth = width; map_ctx.setLineDash([]);
+  map_ctx.beginPath();
+  points.forEach(function (item, index) {
+    var point = to_screen(item.lon, item.lat);
+    if (index === 0) map_ctx.moveTo(point[0], point[1]); else map_ctx.lineTo(point[0], point[1]);
+  });
+  map_ctx.stroke();
+}
+
+// kind is "physics" or "model". Each prediction is joined to where the aircraft really was.
+function draw_prediction_line(position, predictions_now, segment, kind, color) {
+  var lat_field = kind === "physics" ? field.physics_lat : field.model_lat;
+  var lon_field = kind === "physics" ? field.physics_lon : field.model_lon;
+  var points = [to_screen(position.lon, position.lat)];
+  var marks = [];
+  for (var i = 0; i < horizons.length; i++) {
+    var numbers = predictions_now[i];
+    if (!numbers) continue;
+    var point = to_screen(numbers[lon_field], numbers[lat_field]);
+    points.push(point); marks.push([point, horizons[i]]);
+    var real = position_at(segment, current_time_s + horizons[i] * 60);
+    if (real) {
+      var real_point = to_screen(real.lon, real.lat);
+      map_ctx.strokeStyle = color; map_ctx.globalAlpha = 0.45; map_ctx.lineWidth = 1; map_ctx.setLineDash([]);
+      map_ctx.beginPath(); map_ctx.moveTo(point[0], point[1]); map_ctx.lineTo(real_point[0], real_point[1]); map_ctx.stroke();
+      map_ctx.globalAlpha = 1;
+    }
+  }
+  if (points.length < 2) return;
+  map_ctx.strokeStyle = color; map_ctx.lineWidth = 2; map_ctx.setLineDash([6, 4]);
+  map_ctx.beginPath();
+  points.forEach(function (point, index) { if (index === 0) map_ctx.moveTo(point[0], point[1]); else map_ctx.lineTo(point[0], point[1]); });
+  map_ctx.stroke();
+  map_ctx.setLineDash([]);
+  map_ctx.fillStyle = color;
+  marks.forEach(function (mark) {
+    map_ctx.beginPath(); map_ctx.arc(mark[0][0], mark[0][1], 3, 0, 6.2832); map_ctx.fill();
+    if (kind === "model") { map_ctx.font = "10px system-ui, sans-serif"; map_ctx.fillText(mark[1] + "m", mark[0][0] + 5, mark[0][1] - 4); }
+  });
+}
+
+function draw_selection() {
+  var segment = selected_id && segment_by_id.get(selected_id);
+  if (!segment) return;
+  var position = position_at(segment, current_time_s);
+  if (!position) return;
+  var last_time_s = segment.times_s[segment.times_s.length - 1];
+  draw_track_piece(segment, Math.max(segment.times_s[0], current_time_s - 600), current_time_s, colors.past, 2.5);
+  draw_track_piece(segment, current_time_s, Math.min(last_time_s, current_time_s + 1200), colors.truth, 2.5);
+  var predictions_now = prediction_at(segment, current_time_s);
+  if (predictions_now) {
+    draw_prediction_line(position, predictions_now, segment, "physics", colors.physics);
+    draw_prediction_line(position, predictions_now, segment, "model", colors.model);
+    for (var i = 0; i < horizons.length; i++) {
+      var real = predictions_now[i] && position_at(segment, current_time_s + horizons[i] * 60);
+      if (real) {
+        var real_point = to_screen(real.lon, real.lat);
+        map_ctx.fillStyle = colors.truth; map_ctx.fillRect(real_point[0] - 3, real_point[1] - 3, 6, 6);
+      }
+    }
+  }
+  var here = to_screen(position.lon, position.lat);
+  map_ctx.strokeStyle = "#2b2b28"; map_ctx.lineWidth = 2;
+  map_ctx.beginPath(); map_ctx.arc(here[0], here[1], 8, 0, 6.2832); map_ctx.stroke();
+}
+
+function draw_legend() {
+  var left = 12, top = map_height - 112;
+  map_ctx.fillStyle = "rgba(251,250,247,.9)"; map_ctx.fillRect(left - 6, top - 14, 178, 118);
+  map_ctx.font = "11px system-ui, sans-serif"; map_ctx.textBaseline = "middle";
+  var items = [
+    ["line", colors.past, "Past track"], ["line", colors.truth, "Real future"],
+    ["dash", colors.physics, "Physics prediction"], ["dash", colors.model, "Model prediction"],
+    ["dot", colors.test, "Test aircraft (clickable)"], ["dot", colors.training, "Training aircraft"]
+  ];
+  items.forEach(function (item, index) {
+    var y = top + index * 17;
+    map_ctx.strokeStyle = item[1]; map_ctx.fillStyle = item[1]; map_ctx.lineWidth = 2.5;
+    if (item[0] === "dot") {
+      map_ctx.beginPath(); map_ctx.arc(left + 12, y, 4, 0, 6.2832); map_ctx.fill();
+    } else {
+      map_ctx.setLineDash(item[0] === "dash" ? [6, 4] : []);
+      map_ctx.beginPath(); map_ctx.moveTo(left, y); map_ctx.lineTo(left + 24, y); map_ctx.stroke();
+      map_ctx.setLineDash([]);
+    }
+    map_ctx.fillStyle = "#2b2b28"; map_ctx.fillText(item[2], left + 32, y);
+  });
+  map_ctx.textBaseline = "alphabetic";
+}
+
+function draw_map() {
+  map_ctx.setTransform(pixel_ratio, 0, 0, pixel_ratio, 0, 0);
+  map_ctx.fillStyle = "#dfe8ee"; map_ctx.fillRect(0, 0, map_width, map_height);  // sea
+  draw_land(); draw_grid(); draw_coastline(); draw_airports();
+  visible_aircraft = [];
+  segments.forEach(function (segment) {
+    var position = position_at(segment, current_time_s);
+    if (position) visible_aircraft.push({ segment: segment, position: position, screen: to_screen(position.lon, position.lat) });
+  });
+  // Test aircraft are drawn last, so they stay on top.
+  visible_aircraft.sort(function (a, b) { return (a.segment.is_test ? 1 : 0) - (b.segment.is_test ? 1 : 0); });
+  visible_aircraft.forEach(function (item) {
+    map_ctx.fillStyle = item.segment.is_test ? colors.test : colors.training;
+    map_ctx.beginPath(); map_ctx.arc(item.screen[0], item.screen[1], item.segment.is_test ? 4 : 3, 0, 6.2832); map_ctx.fill();
+  });
+  draw_selection();
+  draw_legend();
+  map_ctx.fillStyle = "#2b2b28"; map_ctx.font = "12px system-ui, sans-serif";
+  map_ctx.fillText(visible_aircraft.length + " aircraft in the air  |  " + clock_text(), 12, 18);
+}
+
+function median_of(values) {
+  if (!values.length) return null;
+  var sorted = values.slice().sort(function (a, b) { return a - b; });
+  var middle = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+function mean_of(values) {
+  return values.length ? values.reduce(function (sum, value) { return sum + value; }, 0) / values.length : null;
+}
+
+// All the predictions of the window, grouped by horizon.
+function window_summary() {
+  var rows = horizons.map(function () { return { count: 0, physics_nm: [], model_nm: [], physics_ft: [], model_ft: [] }; });
+  segments.forEach(function (segment) {
+    segment.predictions.forEach(function (predictions_at_moment) {
+      predictions_at_moment.forEach(function (numbers, horizon_index) {
+        if (!numbers) return;
+        var row = rows[horizon_index];
+        row.count++;
+        row.physics_nm.push(numbers[field.physics_error_nm]);
+        row.model_nm.push(numbers[field.model_error_nm]);
+        row.physics_ft.push(numbers[field.physics_alt_error_ft]);
+        row.model_ft.push(numbers[field.model_alt_error_ft]);
+      });
+    });
+  });
+  return rows;
+}
+
+function gain_cell(physics_error, model_error) {
+  if (physics_error === null || model_error === null || physics_error === 0) return "<td>-</td>";
+  var gain = 100 * (physics_error - model_error) / physics_error;
+  return '<td class="' + (gain >= 0 ? "good" : "bad") + '">' + (gain >= 0 ? "+" : "-") + Math.abs(gain).toFixed(0) + "%</td>";
+}
+
+function summary_html() {
+  var rows = window_summary();
+  var html = '<h2>Whole window, test aircraft</h2><p class="note">Median error of every prediction made in this time window, only for aircraft the model never saw in training. Click a green dot on the map to inspect one aircraft.</p>';
+  html += "<table><tr><th>Horizon</th><th>Cases</th><th>Physics NM</th><th>Model NM</th><th>Better by</th><th>Phys ft</th><th>Model ft</th></tr>";
+  rows.forEach(function (row, index) {
+    var physics_nm = median_of(row.physics_nm), model_nm = median_of(row.model_nm);
+    html += "<tr><td>" + horizons[index] + " min</td><td>" + row.count + "</td><td>" + format_number(physics_nm, 2) + "</td><td>" + format_number(model_nm, 2) + "</td>" +
+      gain_cell(physics_nm, model_nm) + "<td>" + format_number(mean_of(row.physics_ft), 0) + "</td><td>" + format_number(mean_of(row.model_ft), 0) + "</td></tr>";
+  });
+  return html + '</table><p class="note">NM = distance error in nautical miles (median). ft = mean absolute altitude error.</p>';
+}
+
+// series: [{color, points: [[x, y], ...], dashed, dots}]. x is minutes from now.
+function draw_line_chart(canvas, series, x_min, x_max, y_min, y_max) {
+  var ratio = window.devicePixelRatio || 1;
+  var width = canvas.clientWidth, height = canvas.clientHeight;
+  canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio);
+  var chart_ctx = canvas.getContext("2d"); chart_ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  var margin_left = 46, margin_right = 8, margin_top = 8, margin_bottom = 24;
+  function x_of(value) { return margin_left + (value - x_min) / (x_max - x_min) * (width - margin_left - margin_right); }
+  function y_of(value) { return height - margin_bottom - (value - y_min) / (y_max - y_min) * (height - margin_top - margin_bottom); }
+  chart_ctx.clearRect(0, 0, width, height);
+  chart_ctx.strokeStyle = "#e6e3da"; chart_ctx.fillStyle = "#6f6e68"; chart_ctx.font = "10px system-ui, sans-serif"; chart_ctx.lineWidth = 1;
+  for (var i = 0; i <= 4; i++) {
+    var value = y_min + (y_max - y_min) * i / 4, y = y_of(value);
+    chart_ctx.beginPath(); chart_ctx.moveTo(margin_left, y); chart_ctx.lineTo(width - margin_right, y); chart_ctx.stroke();
+    chart_ctx.fillText(Math.round(value).toLocaleString(), 2, y + 3);
+  }
+  [-10, 0, 10, 20].forEach(function (minutes) {
+    var x = x_of(minutes);
+    chart_ctx.beginPath(); chart_ctx.moveTo(x, margin_top); chart_ctx.lineTo(x, height - margin_bottom); chart_ctx.stroke();
+    chart_ctx.fillText(minutes + " min", minutes === 20 ? x - 30 : x - 12, height - 8);
+  });
+  chart_ctx.strokeStyle = "#2b2b28";
+  chart_ctx.beginPath(); chart_ctx.moveTo(x_of(0), margin_top); chart_ctx.lineTo(x_of(0), height - margin_bottom); chart_ctx.stroke();
+  series.forEach(function (line) {
+    chart_ctx.strokeStyle = line.color; chart_ctx.fillStyle = line.color; chart_ctx.lineWidth = 2;
+    chart_ctx.setLineDash(line.dashed ? [6, 4] : []);
+    chart_ctx.beginPath();
+    line.points.forEach(function (point, index) {
+      if (index === 0) chart_ctx.moveTo(x_of(point[0]), y_of(point[1])); else chart_ctx.lineTo(x_of(point[0]), y_of(point[1]));
+    });
+    chart_ctx.stroke(); chart_ctx.setLineDash([]);
+    if (line.dots) line.points.forEach(function (point, index) {
+      if (index > 0) { chart_ctx.beginPath(); chart_ctx.arc(x_of(point[0]), y_of(point[1]), 3, 0, 6.2832); chart_ctx.fill(); }
+    });
+  });
+}
+
+function draw_bar_chart(canvas, labels, physics_values, model_values) {
+  var ratio = window.devicePixelRatio || 1;
+  var width = canvas.clientWidth, height = canvas.clientHeight;
+  canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio);
+  var chart_ctx = canvas.getContext("2d"); chart_ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  var margin_left = 46, margin_right = 8, margin_top = 8, margin_bottom = 24;
+  var y_max = Math.max.apply(null, physics_values.concat(model_values).concat([0.1])) * 1.1;
+  function y_of(value) { return height - margin_bottom - value / y_max * (height - margin_top - margin_bottom); }
+  chart_ctx.clearRect(0, 0, width, height);
+  chart_ctx.strokeStyle = "#e6e3da"; chart_ctx.fillStyle = "#6f6e68"; chart_ctx.font = "10px system-ui, sans-serif"; chart_ctx.lineWidth = 1;
+  for (var i = 0; i <= 4; i++) {
+    var value = y_max * i / 4, y = y_of(value);
+    chart_ctx.beginPath(); chart_ctx.moveTo(margin_left, y); chart_ctx.lineTo(width - margin_right, y); chart_ctx.stroke();
+    chart_ctx.fillText(value.toFixed(value < 10 ? 1 : 0), 2, y + 3);
+  }
+  var slot = (width - margin_left - margin_right) / labels.length, bar_width = Math.min(16, slot / 2.6);
+  labels.forEach(function (label, index) {
+    var center = margin_left + slot * (index + 0.5);
+    chart_ctx.fillStyle = colors.physics; chart_ctx.fillRect(center - bar_width - 1, y_of(physics_values[index]), bar_width, height - margin_bottom - y_of(physics_values[index]));
+    chart_ctx.fillStyle = colors.model; chart_ctx.fillRect(center + 1, y_of(model_values[index]), bar_width, height - margin_bottom - y_of(model_values[index]));
+    chart_ctx.fillStyle = "#6f6e68"; chart_ctx.fillText(label, center - 10, height - 8);
+  });
+}
+
+function update_panel() {
+  var segment = selected_id && segment_by_id.get(selected_id);
+  if (!segment) { side_panel.innerHTML = summary_html(); return; }
+  var html = "<h2>Aircraft " + segment.icao.toUpperCase() + '<span class="badge ' + (segment.is_test ? "test" : "training") + '">' + (segment.is_test ? "test" : "training") + "</span></h2>";
+  var position = position_at(segment, current_time_s);
+  if (!position) { side_panel.innerHTML = html + '<p class="note">This flight segment is not in the zone at ' + clock_text() + ". Move the slider.</p>"; return; }
+  html += '<p class="note">' + clock_text() + " &middot; " + Math.round(position.alt).toLocaleString() + " ft &middot; " + position.lat.toFixed(3) + "&deg;, " + position.lon.toFixed(3) + "&deg;</p>";
+  if (!segment.is_test) {
+    side_panel.innerHTML = html + '<p class="note">This aircraft was used to train the model, so predicting it would not be a fair test. Click a green dot instead.</p>';
+    return;
+  }
+  var predictions_now = prediction_at(segment, current_time_s);
+  if (!predictions_now) {
+    side_panel.innerHTML = html + '<p class="note">No prediction at this moment. The model needs 2 minutes of history, and the prediction ends when the real future runs out.</p>';
+    return;
+  }
+  html += '<h3>Altitude (ft)</h3><canvas id="altitude_chart" class="chart" style="height:190px"></canvas><h3>Distance error by horizon (NM)</h3><canvas id="error_chart" class="chart" style="height:150px"></canvas><h3>Numbers</h3>';
+  html += "<table><tr><th>Horizon</th><th>Physics NM</th><th>Model NM</th><th>Phys ft</th><th>Model ft</th></tr>";
+  predictions_now.forEach(function (numbers, index) {
+    if (!numbers) return;
+    html += "<tr><td>" + horizons[index] + " min</td><td>" + format_number(numbers[field.physics_error_nm], 2) + "</td><td>" + format_number(numbers[field.model_error_nm], 2) +
+      "</td><td>" + numbers[field.physics_alt_error_ft] + "</td><td>" + numbers[field.model_alt_error_ft] + "</td></tr>";
+  });
+  html += '</table><p class="note">NM: distance between the predicted and the real position. ft: altitude error.</p>';
+  side_panel.innerHTML = html;
+
+  var last_time_s = segment.times_s[segment.times_s.length - 1];
+  var past_points = [], future_points = [], time_s, point;
+  for (time_s = Math.max(segment.times_s[0], current_time_s - 600); time_s <= current_time_s; time_s += 30) {
+    point = position_at(segment, time_s); if (point) past_points.push([(time_s - current_time_s) / 60, point.alt]);
+  }
+  for (time_s = current_time_s; time_s <= Math.min(last_time_s, current_time_s + 1200); time_s += 30) {
+    point = position_at(segment, time_s); if (point) future_points.push([(time_s - current_time_s) / 60, point.alt]);
+  }
+  var physics_points = [[0, position.alt]], model_points = [[0, position.alt]];
+  var labels = [], physics_errors = [], model_errors = [];
+  predictions_now.forEach(function (numbers, index) {
+    if (!numbers) return;
+    physics_points.push([horizons[index], numbers[field.physics_alt]]);
+    model_points.push([horizons[index], numbers[field.model_alt]]);
+    labels.push(horizons[index] + "m");
+    physics_errors.push(numbers[field.physics_error_nm]);
+    model_errors.push(numbers[field.model_error_nm]);
+  });
+  var all_altitudes = past_points.concat(future_points).concat(physics_points).concat(model_points).map(function (item) { return item[1]; });
+  var lowest = Math.min.apply(null, all_altitudes), highest = Math.max.apply(null, all_altitudes);
+  var padding = Math.max(200, (highest - lowest) * 0.08);
+  draw_line_chart(document.getElementById("altitude_chart"), [
+    { color: colors.past, points: past_points },
+    { color: colors.truth, points: future_points },
+    { color: colors.physics, points: physics_points, dashed: true, dots: true },
+    { color: colors.model, points: model_points, dashed: true, dots: true }
+  ], -10, 20, Math.max(0, lowest - padding), highest + padding);
+  draw_bar_chart(document.getElementById("error_chart"), labels, physics_errors, model_errors);
+}
+
+function render() {
+  time_slider.value = String(current_time_s / 60);
+  clock_label.textContent = clock_text();
+  draw_map();
+  update_panel();
+}
+
+function set_minute(minute) {
+  current_time_s = Math.max(0, Math.min(window_minutes, minute)) * 60;
+  render();
+}
+
+function stop_playing() {
+  is_playing = false; play_button.textContent = "Play";
+  if (play_timer) { clearInterval(play_timer); play_timer = null; }
+}
+function toggle_playing() {
+  if (is_playing) { stop_playing(); return; }
+  if (current_time_s >= window_minutes * 60) current_time_s = 0;
+  is_playing = true; play_button.textContent = "Pause";
+  play_timer = setInterval(function () {
+    if (current_time_s >= window_minutes * 60) { stop_playing(); return; }
+    set_minute(current_time_s / 60 + 1);
+  }, 1000 / Number(speed_select.value));
+}
+
+function nearest_aircraft(x, y, max_distance) {
+  var best = null, best_squared = max_distance * max_distance;
+  visible_aircraft.forEach(function (item) {
+    var dx = item.screen[0] - x, dy = item.screen[1] - y;
+    var squared = dx * dx + dy * dy;
+    var better = squared < best_squared || (best && squared === best_squared && item.segment.is_test && !best.segment.is_test);
+    if (better) { best_squared = squared; best = item; }
+  });
+  return best;
+}
+
+map_canvas.addEventListener("pointerdown", function (event) {
+  drag_state = { x: event.clientX, y: event.clientY, moved: false };
+  map_canvas.setPointerCapture(event.pointerId);
+  map_canvas.classList.add("dragging");
+});
+map_canvas.addEventListener("pointermove", function (event) {
+  var rect = map_canvas.getBoundingClientRect(), x = event.clientX - rect.left, y = event.clientY - rect.top;
+  if (drag_state) {
+    var dx = event.clientX - drag_state.x, dy = event.clientY - drag_state.y;
+    if (Math.abs(dx) + Math.abs(dy) > 4) drag_state.moved = true;
+    if (drag_state.moved) {
+      view.center_lon -= dx / (cos_center_lat() * view.pixels_per_degree);
+      view.center_lat += dy / view.pixels_per_degree;
+      drag_state.x = event.clientX; drag_state.y = event.clientY;
+      draw_map();
+    }
+    return;
+  }
+  var item = nearest_aircraft(x, y, 10);
+  if (item) {
+    tooltip.style.display = "block"; tooltip.style.left = (x + 12) + "px"; tooltip.style.top = (y + 12) + "px";
+    tooltip.textContent = item.segment.icao.toUpperCase() + "  " + Math.round(item.position.alt).toLocaleString() + " ft  " + (item.segment.is_test ? "test aircraft" : "training aircraft");
+  } else {
+    tooltip.style.display = "none";
+  }
+});
+map_canvas.addEventListener("pointerup", function (event) {
+  map_canvas.classList.remove("dragging");
+  var was_drag = drag_state && drag_state.moved;
+  drag_state = null;
+  if (was_drag) return;
+  var rect = map_canvas.getBoundingClientRect();
+  var item = nearest_aircraft(event.clientX - rect.left, event.clientY - rect.top, 12);
+  selected_id = item ? item.segment.id : null;
+  render();
+});
+map_canvas.addEventListener("wheel", function (event) {
+  event.preventDefault();
+  var rect = map_canvas.getBoundingClientRect(), x = event.clientX - rect.left, y = event.clientY - rect.top;
+  var before = to_geo(x, y);
+  view.pixels_per_degree *= Math.exp(-event.deltaY * 0.0015);
+  view.pixels_per_degree = Math.max(20, Math.min(20000, view.pixels_per_degree));
+  var after = to_geo(x, y);
+  view.center_lon += before[0] - after[0];
+  view.center_lat += before[1] - after[1];
+  draw_map();
+}, { passive: false });
+map_canvas.addEventListener("dblclick", function () { fit_view(); draw_map(); });
+map_canvas.addEventListener("pointerleave", function () { tooltip.style.display = "none"; });
+
+time_slider.max = String(window_minutes);
+time_slider.addEventListener("input", function () { stop_playing(); set_minute(Number(time_slider.value)); });
+play_button.addEventListener("click", toggle_playing);
+speed_select.addEventListener("change", function () { if (is_playing) { stop_playing(); toggle_playing(); } });
+window.addEventListener("keydown", function (event) {
+  if (event.key === "ArrowRight") { stop_playing(); set_minute(current_time_s / 60 + 1); }
+  else if (event.key === "ArrowLeft") { stop_playing(); set_minute(current_time_s / 60 - 1); }
+  else if (event.key === " ") { event.preventDefault(); toggle_playing(); }
+});
+window.addEventListener("resize", function () { resize_canvas(); render(); });
+
+document.getElementById("subtitle").textContent = flight_data.subtitle;
+resize_canvas(); fit_view(); render();
+})();
+</script>
+</body>
+</html>
