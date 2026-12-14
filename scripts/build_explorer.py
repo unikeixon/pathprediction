@@ -1,4 +1,11 @@
-"""Build output/explorer.html: an interactive map of a time window of the day."""
+"""Build output/explorer.html: an interactive map of a time window of the day.
+
+With the multi-day data in data/, the map shows the held-out test day
+(2025-07-22) and the model behind the predictions is trained on the seven
+training days (13-19 July) from the build_features.py cache, so clicking an
+aircraft shows what the extra days bought. Without that data it falls back
+to the old single-day behaviour: train and test split by aircraft.
+"""
 
 import json
 from pathlib import Path
@@ -6,6 +13,7 @@ from pathlib import Path
 import pandas as pd
 
 from pathprediction.cleaning.segments import drop_no_speed
+from pathprediction.config import test_days, train_days
 from pathprediction.evaluation.baseline import get_geod, to_ns
 from pathprediction.evaluation.cases import build_cases, forecast_horizons
 from pathprediction.evaluation.trend import evaluate_trend, hybrid_params
@@ -17,7 +25,7 @@ from pathprediction.models.split import split_aircraft
 from pathprediction.plots import build_flight_predictions
 from pathprediction.zone import zone_bbox
 
-day = "2025_07_15"  # change this one line to explore another day
+day = test_days[0] if test_days else "2025_07_15"  # held-out test day, if present
 start_utc = f"{day.replace('_', '-')} 08:00"
 window_minutes = 120
 track_step = 2  # keep one of every N grid points
@@ -36,16 +44,47 @@ print("Computing physics errors for the whole day...")
 cases = build_cases(tracks)
 errors = evaluate_trend(cases, tracks, forecast_horizons, geod=geod, params=hybrid_params)
 data = add_features(errors, tracks)
-train_icaos, test_icaos = split_aircraft(data["icao"].unique())
 
-model_path = data_directory / "models" / f"residual_hybrid_{day}.joblib"
+multi_day = bool(train_days) and day in test_days
+if multi_day:
+    # Every aircraft on the test day is unseen: the model only ever saw the
+    # training days, so all of them get predictions on the map.
+    test_icaos = set(data["icao"].unique())
+    model_path = (
+        data_directory / "models"
+        / f"residual_hybrid_train_{train_days[0]}_{train_days[-1]}.joblib"
+    )
+else:
+    train_icaos, test_icaos = split_aircraft(data["icao"].unique())
+    test_icaos = set(test_icaos)
+    model_path = data_directory / "models" / f"residual_hybrid_{day}.joblib"
+
 if model_path.exists():
     models, features = load_models(model_path)
     print("Loaded models from", model_path)
 else:
     features = kinematic_features + position_features
-    print("Training models...")
-    models = train_models(data[data["icao"].isin(set(train_icaos))], features, forecast_horizons)
+    if multi_day:
+        missing = [
+            train_day for train_day in train_days
+            if not (data_directory / f"features_{train_day}.parquet").exists()
+        ]
+        if missing:
+            raise SystemExit(
+                "Falten les features de: " + ", ".join(missing) + "\n"
+                "Executeu primer:  python scripts/build_features.py"
+            )
+        print(f"Training models on {len(train_days)} days: {train_days}...")
+        columns = ["horizon_min", "along_nm", "cross_nm", "vert_ft"] + features
+        train_data = pd.concat(
+            [pd.read_parquet(data_directory / f"features_{train_day}.parquet", columns=columns)
+             for train_day in train_days],
+            ignore_index=True,
+        )
+    else:
+        print("Training models...")
+        train_data = data[data["icao"].isin(set(train_icaos))]
+    models = train_models(train_data, features, forecast_horizons)
     model_path.parent.mkdir(exist_ok=True)
     save_models(models, features, model_path)
 
@@ -116,7 +155,11 @@ page_data = {
     "window_minutes": window_minutes,
     "horizons": list(forecast_horizons),
     "map_box": map_box,
-    "subtitle": f"{start_utc} UTC, {window_minutes} min window | {len(segments)} flight segments",
+    "subtitle": (
+        f"{start_utc} UTC, {window_minutes} min window | {len(segments)} flight segments"
+        + (f" | model trained on {train_days[0]}..{train_days[-1]}, test day {day}"
+           if multi_day else "")
+    ),
     "airports": [{"code": a.ident, "lat": float(a.latitude_deg), "lon": float(a.longitude_deg)} for a in airports.itertuples()],
     "runways": runway_lines,
     "coastline": coastline,

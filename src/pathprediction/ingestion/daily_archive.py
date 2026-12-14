@@ -3,6 +3,7 @@
 import gzip
 import json
 import tarfile
+import zlib
 from pathlib import Path
 
 import pandas as pd
@@ -27,9 +28,16 @@ def read_trace_files(tar_path, max_files=None):
             if icao.startswith("~"):  # temporary addresses
                 continue
             raw = tar.extractfile(member).read()
-            if raw[:2] == b"\x1f\x8b":
-                raw = gzip.decompress(raw)
-            yield icao, json.loads(raw)
+            try:
+                if raw[:2] == b"\x1f\x8b":
+                    raw = gzip.decompress(raw)
+                data = json.loads(raw)
+            except (OSError, EOFError, zlib.error, json.JSONDecodeError) as error:
+                # One corrupt aircraft file should not lose the whole day
+                # (2025-10-15 has exactly one, out of 54,488).
+                print(f"  skipping corrupt trace {member.name}: {error}")
+                continue
+            yield icao, data
             count += 1
             if max_files is not None and count >= max_files:
                 break

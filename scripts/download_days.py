@@ -54,7 +54,8 @@ def download_part(asset):
         path.unlink()
     print(f"downloading {asset['name']} ({asset['size'] / 1e9:.2f} GB)", flush=True)
     subprocess.run(
-        ["curl", "-L", "--fail", "--retry", "5", "--retry-delay", "5",
+        ["curl", "-L", "--fail", "--retry", "10", "--retry-all-errors",
+         "--retry-delay", "5", "--connect-timeout", "30",
          "-C", "-", "-o", str(path), asset["url"]],
         check=True,
     )
@@ -117,23 +118,29 @@ def process(day):
 def main():
     data_directory.mkdir(exist_ok=True)
     external_directory.mkdir(exist_ok=True)
-    manifest = {}
-    assets_by_day = {}
-    for day in all_days:
-        tag, release_url, assets = release_assets(day)
-        assets_by_day[day] = assets
-        manifest[day] = {
-            "kind": "external" if day in external_days else "core",
-            "release": tag,
-            "release_url": release_url,
-            "assets": assets,
-            "archive_bytes": sum(asset["size"] for asset in assets),
-            "licence": "ODbL 1.0 (adsb.lol contributors)",
-        }
-        print(day, tag, f"{manifest[day]['archive_bytes'] / 1e9:.2f} GB", flush=True)
-    (data_directory / "download_manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-    )
+    manifest_path = data_directory / "download_manifest.json"
+    if manifest_path.exists():
+        # Reuse the verified asset list: the unauthenticated GitHub API is
+        # rate-limited, and a restart should not need it again.
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assets_by_day = {day: manifest[day]["assets"] for day in all_days}
+        print("Reusing", manifest_path, flush=True)
+    else:
+        manifest = {}
+        assets_by_day = {}
+        for day in all_days:
+            tag, release_url, assets = release_assets(day)
+            assets_by_day[day] = assets
+            manifest[day] = {
+                "kind": "external" if day in external_days else "core",
+                "release": tag,
+                "release_url": release_url,
+                "assets": assets,
+                "archive_bytes": sum(asset["size"] for asset in assets),
+                "licence": "ODbL 1.0 (adsb.lol contributors)",
+            }
+            print(day, tag, f"{manifest[day]['archive_bytes'] / 1e9:.2f} GB", flush=True)
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     # Four part downloads at a time; one day processed at a time, as soon as
     # both of its parts have landed.
@@ -148,9 +155,13 @@ def main():
                 print(f"already processed, skipping download: {day}", flush=True)
                 continue
             archive = destination / f"day_{day}.tar"
+            if not archive.exists():
+                # An external day whose processing failed last time still has
+                # its archive in data/, waiting to be processed and moved.
+                archive = data_directory / f"day_{day}.tar"
             expected = manifest[day]["archive_bytes"]
             if archive.exists() and archive.stat().st_size == expected:
-                if day in external_days:
+                if day in external_days and archive.parent == external_directory:
                     shutil.move(archive, data_directory / archive.name)
                 future = process_pool.submit(process, day)
                 pending[future] = ("process", day)
