@@ -11,15 +11,17 @@ from pathprediction.evaluation.baseline import apply_correction, to_ns
 from pathprediction.evaluation.trend import simulate_trend
 from pathprediction.models.residual import predict_corrections
 
-colors = {"past": "#35566f", "truth": "#4f8a5b", "physics": "#8b9097", "ml": "#c4573a"}
+colors = {"past": "#35566f", "truth": "#4f8a5b", "physics": "#8b9097", "ml": "#c4573a", "od": "#7a4fa3"}
 land_color = "#c9d3da"
 back_color = "#fbfaf7"
 
 warnings.filterwarnings("ignore", message="Ignoring fixed x limits")
 
 
-def build_flight_predictions(flight_rows, models, features, horizons, geod, physics_params=None):
-    """One row per (t0, horizon) with the real, physics and ML positions and their errors."""
+def build_flight_predictions(flight_rows, models, features, horizons, geod, physics_params=None,
+                             od_models=None, od_features=None):
+    """One row per (t0, horizon) with real, physics, base ML and, if given,
+    origin/destination ML positions and their errors."""
     pieces = []
     for horizon in horizons:
         rows = flight_rows[flight_rows["horizon_min"] == horizon]
@@ -34,7 +36,24 @@ def build_flight_predictions(flight_rows, models, features, horizons, geod, phys
         )
         along_left = rows["along_nm"].to_numpy() - correction["along_nm"].to_numpy()
         cross_left = rows["cross_nm"].to_numpy() - correction["cross_nm"].to_numpy()
+        if od_models is not None:
+            od_correction = predict_corrections(od_models, rows, od_features, horizon)
+            lat_od, lon_od = apply_correction(
+                rows, lat_phys, lon_phys,
+                od_correction["along_nm"].to_numpy(), od_correction["cross_nm"].to_numpy(), geod,
+            )
+            od_along_left = rows["along_nm"].to_numpy() - od_correction["along_nm"].to_numpy()
+            od_cross_left = rows["cross_nm"].to_numpy() - od_correction["cross_nm"].to_numpy()
+            od_columns = {
+                "lat_od": lat_od, "lon_od": lon_od,
+                "alt_od": alt_phys + od_correction["vert_ft"].to_numpy(),
+                "dist_od_nm": np.hypot(od_along_left, od_cross_left),
+                "vert_od_ft": rows["vert_ft"].to_numpy() - od_correction["vert_ft"].to_numpy(),
+            }
+        else:
+            od_columns = {}
         pieces.append(pd.DataFrame({
+            **od_columns,
             "segment_id": rows["segment_id"].to_numpy(),
             "t0": rows["t0"].reset_index(drop=True),
             "horizon_min": horizon,

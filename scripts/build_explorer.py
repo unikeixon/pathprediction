@@ -21,6 +21,7 @@ from pathprediction.ingestion.airports import load_zone_airports
 from pathprediction.models.residual import (
     add_features, kinematic_features, load_models, position_features, save_models, train_models,
 )
+from pathprediction.models.origin_destination import add_origin_destination
 from pathprediction.models.split import split_aircraft
 from pathprediction.plots import build_flight_predictions
 from pathprediction.zone import zone_bbox
@@ -88,14 +89,50 @@ else:
     model_path.parent.mkdir(exist_ok=True)
     save_models(models, features, model_path)
 
+# Origin/destination line, when compare_origin_destination.py has trained it.
+od_models = od_features = None
+route_by_segment = {}
+if multi_day:
+    od_model_path = (
+        data_directory / "models"
+        / f"residual_hybrid_od_train_{train_days[0]}_{train_days[-1]}.joblib"
+    )
+    callsigns_path = data_directory / f"callsigns_{day}.parquet"
+    routes_path = data_directory / "routes.csv"
+    if od_model_path.exists() and callsigns_path.exists() and routes_path.exists():
+        segment_start = (
+            tracks.groupby("segment_id")["time"].min().rename("segment_start").reset_index()
+        )
+        data = data.merge(segment_start, on="segment_id", how="left")
+        data = add_origin_destination(
+            data, pd.read_parquet(callsigns_path), pd.read_csv(routes_path)
+        )
+        od_models, od_features = load_models(od_model_path)
+        print("Loaded origin/destination models from", od_model_path)
+        for segment_id, group in data.groupby("segment_id"):
+            known = group[group["callsign"].notna()]
+            if not known.empty:
+                first = known.iloc[0]
+                route_by_segment[int(segment_id)] = (
+                    str(first["callsign"]),
+                    "" if pd.isna(first["origin_icao"]) else str(first["origin_icao"]),
+                    "" if pd.isna(first["destination_icao"]) else str(first["destination_icao"]),
+                )
+    else:
+        print("No origin/destination model yet: run compare_origin_destination.py")
+
 window_rows = data[
     data["icao"].isin(test_icaos) & (data["t0"] >= window_start) & (data["t0"] <= window_end)
 ]
 print("Prediction rows in the window:", len(window_rows))
-predictions = build_flight_predictions(window_rows, models, features, forecast_horizons, geod, hybrid_params)
+predictions = build_flight_predictions(
+    window_rows, models, features, forecast_horizons, geod, hybrid_params,
+    od_models=od_models, od_features=od_features,
+)
 
-# Per (aircraft, moment, horizon): physics lat, lon, alt, model lat, lon, alt, then the
-# horizontal (NM) and altitude (ft) errors of physics and model, as the template expects
+# Per (aircraft, moment, horizon): physics lat, lon, alt, base model lat, lon, alt,
+# horizontal (NM) and altitude (ft) errors of both, then the same for the
+# origin/destination model (nulls when it is not trained), as the template expects
 predictions_by_segment = {}
 for row in predictions.itertuples(index=False):
     seconds_from_start = int((row.t0 - window_start).total_seconds())
@@ -105,6 +142,13 @@ for row in predictions.itertuples(index=False):
         round(float(row.dist_phys_nm), 2), round(float(row.dist_ml_nm), 2),
         int(abs(row.vert_phys_ft)), int(abs(row.vert_ml_ft)),
     ]
+    if od_models is not None:
+        numbers += [
+            round(float(row.lat_od), 4), round(float(row.lon_od), 4), int(row.alt_od),
+            round(float(row.dist_od_nm), 2), int(abs(row.vert_od_ft)),
+        ]
+    else:
+        numbers += [None, None, None, None, None]
     by_moment = predictions_by_segment.setdefault(int(row.segment_id), {})
     by_moment.setdefault(seconds_from_start, {})[int(row.horizon_min)] = numbers
 
@@ -120,8 +164,10 @@ for segment_id, segment in window_tracks.groupby("segment_id"):
     if kept.index[-1] != segment.index[-1]:
         kept = pd.concat([kept, segment.iloc[[-1]]])
     altitude = kept["alt_baro_ft"].ffill().bfill().fillna(0)
+    callsign, origin, destination = route_by_segment.get(int(segment_id), ("", "", ""))
     item = {
         "id": str(segment_id),
+        "callsign": callsign, "origin": origin, "destination": destination,
         "icao": str(segment["icao"].iloc[0]),
         "is_test": bool(segment["icao"].iloc[0] in test_icaos),
         "times_s": [int((t - window_start).total_seconds()) for t in kept["time"]],
@@ -157,8 +203,9 @@ page_data = {
     "map_box": map_box,
     "subtitle": (
         f"{start_utc} UTC, {window_minutes} min window | {len(segments)} flight segments"
-        + (f" | model trained on {train_days[0]}..{train_days[-1]}, test day {day}"
+        + (f" | base model trained on {train_days[0]}..{train_days[-1]}, test day {day}"
            if multi_day else "")
+        + (" | purple line: base + origin/destination" if od_models is not None else "")
     ),
     "airports": [{"code": a.ident, "lat": float(a.latitude_deg), "lon": float(a.longitude_deg)} for a in airports.itertuples()],
     "runways": runway_lines,

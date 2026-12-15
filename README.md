@@ -58,6 +58,20 @@ python scripts\show_flight.py                 # one flight, minute by minute
 `train_residuals.py`, `compare_baselines.py` and `diagnose.py` need the full
 multi-day dataset in `data/` and say so if it is not there yet.
 
+Origin/destination ablation, one extra line against the base learning:
+
+```powershell
+python scripts\build_callsigns.py             # callsigns from the daily archives
+python scripts\fetch_routes.py --limit 9000   # origin/destination per callsign (adsbdb)
+python scripts\compare_origin_destination.py  # base vs base + origin/destination
+python scripts\build_explorer.py              # map with the purple OD line
+```
+
+The callsign is the last one broadcast at or before the prediction moment and
+the route is that callsign's scheduled origin/destination, so nothing looks
+at the future of the track. The route database is today's, not a historical
+flight-plan archive, which is noise the validation days show.
+
 ## Next inputs to add
 
 In rough order of expected impact, each one kept only if it improves the

@@ -74,11 +74,7 @@ test_day = test_days[0]
 train = data[data["day"].isin(train_days)]
 validation = data[data["day"].isin(validation_days)]
 test = data[data["day"] == test_day]
-print("Train days:", train_days, "| validation:", validation_days, "| test day:", test_day)
-print("Rows: train", len(train), "| validation", len(validation), "| test", len(test))
-print("Aircraft: train", train["icao"].nunique(),
-      "| validation", validation["icao"].nunique(),
-      "| test", test["icao"].nunique())
+print(f"Train {train_days[0]}..{train_days[-1]} | validation {validation_days} | test {test_day}")
 
 
 def run(train_day_list, features, horizons, eval_data):
@@ -120,41 +116,42 @@ validation_summaries = {
     "ml_kinematics": summarize(validation_a),
     "ml_position": summarize(validation_b),
 }
-print(f"\n=== Validation days {validation_days}: hybrid physics vs learning model ===")
-print(pd.concat({name: s[columns] for name, s in validation_summaries.items()}, axis=1).to_string())
 
 summaries = {
     "physics_hybrid": summarize(test),
     "ml_kinematics": summarize(test_a),
     "ml_position": summarize(test_b),
 }
-print(f"\n=== Hybrid physics vs learning model, on the test day {test_day} ===")
-print(pd.concat({name: s[columns] for name, s in summaries.items()}, axis=1).to_string())
-for name, summary in summaries.items():
-    log_experiment(
-        name, summary, [f"features_{day}.parquet" for day in days],
-        train["icao"].nunique(), test["icao"].nunique(),
-        notes=f"train {train_days[0]}..{train_days[-1]}, validation {validation_days}, test {test_day}",
-    )
-print("\nResults added to results/experiments.csv")
+for split_name, split_summaries in (("validation", validation_summaries), ("test", summaries)):
+    for name, summary in split_summaries.items():
+        log_experiment(
+            name, summary, [f"features_{day}.parquet" for day in days],
+            train["icao"].nunique(), test["icao"].nunique(), split=split_name,
+            notes=f"train {train_days[0]}..{train_days[-1]}, validation {validation_days}, test {test_day}",
+        )
+print("Results: results/experiments.xlsx")
 
 if args.learning_curve:
-    print("\n=== Learning curve (model with position, validation days): error vs training days ===")
     for n_days in range(1, len(train_days) + 1):
         result = summarize(run(train_days[:n_days], features_b, (5, 10, 20), validation))
-        print(f"\n{n_days} training day(s)")
-        print(result[["dist_median_nm", "dist_p90_nm"]].to_string())
-else:
-    print("\nLearning curve skipped (slow refits). Add --learning-curve to run it.")
+        log_experiment(
+            f"ml_position_learning_curve_{n_days}d", result,
+            [f"features_{day}.parquet" for day in days],
+            train["icao"].nunique(), test["icao"].nunique(), split="validation",
+            notes=f"learning curve, {n_days} training day(s)",
+        )
+    print("Learning curve: results/experiments.xlsx")
 
 horizons = (5, 10, 20)
 physics_phase = summarize(test[test["horizon_min"].isin(horizons)], by=("phase", "horizon_min"))
 ml_phase = summarize(test_b[test_b["horizon_min"].isin(horizons)], by=("phase", "horizon_min"))
-print("\n=== By flight phase: hybrid physics vs ML + position (test day) ===")
-print(pd.concat({
-    "physics (hybrid)": physics_phase[["cases", "dist_median_nm", "dist_p90_nm", "vert_mae_ft"]],
-    "ML + position": ml_phase[["dist_median_nm", "dist_p90_nm", "vert_mae_ft"]],
-}, axis=1).to_string())
+for phase in physics_phase.index.get_level_values("phase").unique():
+    for name, phase_summary in (("physics_hybrid", physics_phase), ("ml_position", ml_phase)):
+        log_experiment(
+            name, phase_summary.loc[phase], [f"features_{day}.parquet" for day in days],
+            train["icao"].nunique(), test["icao"].nunique(), split="test",
+            subset=f"phase:{phase}", notes=f"by flight phase, test {test_day}",
+        )
 
 # --- Visual summary: how much more precise is the ML than the physics? ---
 labels = {
@@ -193,4 +190,4 @@ output_directory = project_root / "output"
 output_directory.mkdir(exist_ok=True)
 chart_path = output_directory / "precision.png"
 figure.savefig(chart_path, dpi=150)
-print("\nSaved visual summary:", chart_path)
+print("Chart:", chart_path)
