@@ -64,7 +64,7 @@
 var horizons = flight_data.horizons;
 var window_start_s = flight_data.window_start_s;
 var window_minutes = flight_data.window_minutes;
-var colors = { past: "#35566f", truth: "#4f8a5b", physics: "#8b9097", model: "#c4573a", od: "#7a4fa3", test: "#3f7f73", training: "#b9b7ae" };
+var colors = { past: "#35566f", truth: "#4f8a5b", physics: "#8b9097", model: "#c4573a", flight_plan: "#7a4fa3", test: "#3f7f73", training: "#b9b7ae" };
 
 // Position of each number inside one prediction (the page receives them as a plain list).
 var field = {
@@ -72,7 +72,7 @@ var field = {
   model_lat: 3, model_lon: 4, model_alt: 5,
   physics_error_nm: 6, model_error_nm: 7,
   physics_alt_error_ft: 8, model_alt_error_ft: 9,
-  od_lat: 10, od_lon: 11, od_alt: 12, od_error_nm: 13, od_alt_error_ft: 14
+  flight_plan_lat: 10, flight_plan_lon: 11, flight_plan_alt: 12, flight_plan_error_nm: 13, flight_plan_alt_error_ft: 14
 };
 
 var segments = flight_data.segments.map(function (item) {
@@ -263,7 +263,7 @@ function draw_track_piece(segment, from_s, to_s, color, width) {
   map_ctx.stroke();
 }
 
-// kind is "physics", "model" (base learning) or "od" (base + origin/destination). Each prediction is joined to where the aircraft really was.
+// kind is "physics", "model" (base learning) or "flight_plan" (flight plan). Each prediction is joined to where the aircraft really was.
 function draw_prediction_line(position, predictions_now, segment, kind, color) {
   var lat_field = field[kind + "_lat"], lon_field = field[kind + "_lon"];
   var points = [to_screen(position.lon, position.lat)];
@@ -306,7 +306,7 @@ function draw_selection() {
   if (predictions_now) {
     draw_prediction_line(position, predictions_now, segment, "physics", colors.physics);
     draw_prediction_line(position, predictions_now, segment, "model", colors.model);
-    draw_prediction_line(position, predictions_now, segment, "od", colors.od);
+    draw_prediction_line(position, predictions_now, segment, "flight_plan", colors.flight_plan);
     for (var i = 0; i < horizons.length; i++) {
       var real = predictions_now[i] && position_at(segment, current_time_s + horizons[i] * 60);
       if (real) {
@@ -327,7 +327,7 @@ function draw_legend() {
   var items = [
     ["line", colors.past, "Past track"], ["line", colors.truth, "Real future"],
     ["dash", colors.physics, "Physics prediction"], ["dash", colors.model, "Base learning prediction"],
-    ["dash", colors.od, "Base + origin/destination"],
+    ["dash", colors.flight_plan, "Flight plan"],
     ["dot", colors.test, "Test aircraft (clickable)"], ["dot", colors.training, "Training aircraft"]
   ];
   items.forEach(function (item, index) {
@@ -378,7 +378,7 @@ function mean_of(values) {
 
 // All the predictions of the window, grouped by horizon.
 function window_summary() {
-  var rows = horizons.map(function () { return { count: 0, physics_nm: [], model_nm: [], od_nm: [], physics_ft: [], model_ft: [], od_ft: [] }; });
+  var rows = horizons.map(function () { return { count: 0, physics_nm: [], model_nm: [], fp_nm: [], physics_ft: [], model_ft: [], fp_ft: [] }; });
   segments.forEach(function (segment) {
     segment.predictions.forEach(function (predictions_at_moment) {
       predictions_at_moment.forEach(function (numbers, horizon_index) {
@@ -389,9 +389,9 @@ function window_summary() {
         row.model_nm.push(numbers[field.model_error_nm]);
         row.physics_ft.push(numbers[field.physics_alt_error_ft]);
         row.model_ft.push(numbers[field.model_alt_error_ft]);
-        if (numbers[field.od_error_nm] !== null && numbers[field.od_error_nm] !== undefined) {
-          row.od_nm.push(numbers[field.od_error_nm]);
-          row.od_ft.push(numbers[field.od_alt_error_ft]);
+        if (numbers[field.flight_plan_error_nm] !== null && numbers[field.flight_plan_error_nm] !== undefined) {
+          row.fp_nm.push(numbers[field.flight_plan_error_nm]);
+          row.fp_ft.push(numbers[field.flight_plan_alt_error_ft]);
         }
       });
     });
@@ -408,11 +408,11 @@ function gain_cell(physics_error, model_error) {
 function summary_html() {
   var rows = window_summary();
   var html = '<h2>Whole window, test aircraft</h2><p class="note">Median error of every prediction made in this time window, only for aircraft the model never saw in training. Click a green dot on the map to inspect one aircraft.</p>';
-  html += "<table><tr><th>Horizon</th><th>Cases</th><th>Physics NM</th><th>Base NM</th><th>+OD NM</th><th>OD vs base</th></tr>";
+  html += "<table><tr><th>Horizon</th><th>Cases</th><th>Physics NM</th><th>Base NM</th><th>Flight plan NM</th><th>Flight plan vs base</th></tr>";
   rows.forEach(function (row, index) {
-    var physics_nm = median_of(row.physics_nm), model_nm = median_of(row.model_nm), od_nm = median_of(row.od_nm);
-    html += "<tr><td>" + horizons[index] + " min</td><td>" + row.count + "</td><td>" + format_number(physics_nm, 2) + "</td><td>" + format_number(model_nm, 2) + "</td><td>" + format_number(od_nm, 2) + "</td>" +
-      gain_cell(model_nm, od_nm) + "</tr>";
+    var physics_nm = median_of(row.physics_nm), model_nm = median_of(row.model_nm), fp_nm = median_of(row.fp_nm);
+    html += "<tr><td>" + horizons[index] + " min</td><td>" + row.count + "</td><td>" + format_number(physics_nm, 2) + "</td><td>" + format_number(model_nm, 2) + "</td><td>" + format_number(fp_nm, 2) + "</td>" +
+      gain_cell(model_nm, fp_nm) + "</tr>";
   });
   return html + '</table><p class="note">NM = distance error in nautical miles (median). ft = mean absolute altitude error.</p>';
 }
@@ -454,13 +454,13 @@ function draw_line_chart(canvas, series, x_min, x_max, y_min, y_max) {
   });
 }
 
-function draw_bar_chart(canvas, labels, physics_values, model_values, od_values) {
+function draw_bar_chart(canvas, labels, physics_values, model_values, fp_values) {
   var ratio = window.devicePixelRatio || 1;
   var width = canvas.clientWidth, height = canvas.clientHeight;
   canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio);
   var chart_ctx = canvas.getContext("2d"); chart_ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   var margin_left = 46, margin_right = 8, margin_top = 8, margin_bottom = 24;
-  var y_max = Math.max.apply(null, physics_values.concat(model_values).concat(od_values || []).concat([0.1])) * 1.1;
+  var y_max = Math.max.apply(null, physics_values.concat(model_values).concat(fp_values || []).concat([0.1])) * 1.1;
   function y_of(value) { return height - margin_bottom - value / y_max * (height - margin_top - margin_bottom); }
   chart_ctx.clearRect(0, 0, width, height);
   chart_ctx.strokeStyle = "#e6e3da"; chart_ctx.fillStyle = "#6f6e68"; chart_ctx.font = "10px system-ui, sans-serif"; chart_ctx.lineWidth = 1;
@@ -474,8 +474,8 @@ function draw_bar_chart(canvas, labels, physics_values, model_values, od_values)
     var center = margin_left + slot * (index + 0.5);
     chart_ctx.fillStyle = colors.physics; chart_ctx.fillRect(center - 1.5 * bar_width - 1, y_of(physics_values[index]), bar_width, height - margin_bottom - y_of(physics_values[index]));
     chart_ctx.fillStyle = colors.model; chart_ctx.fillRect(center - 0.5 * bar_width, y_of(model_values[index]), bar_width, height - margin_bottom - y_of(model_values[index]));
-    if (od_values && od_values[index] !== null && od_values[index] !== undefined) {
-      chart_ctx.fillStyle = colors.od; chart_ctx.fillRect(center + 0.5 * bar_width + 1, y_of(od_values[index]), bar_width, height - margin_bottom - y_of(od_values[index]));
+    if (fp_values && fp_values[index] !== null && fp_values[index] !== undefined) {
+      chart_ctx.fillStyle = colors.flight_plan; chart_ctx.fillRect(center + 0.5 * bar_width + 1, y_of(fp_values[index]), bar_width, height - margin_bottom - y_of(fp_values[index]));
     }
     chart_ctx.fillStyle = "#6f6e68"; chart_ctx.fillText(label, center - 10, height - 8);
   });
@@ -501,11 +501,11 @@ function update_panel() {
     return;
   }
   html += '<h3>Altitude (ft)</h3><canvas id="altitude_chart" class="chart" style="height:190px"></canvas><h3>Distance error by horizon (NM)</h3><canvas id="error_chart" class="chart" style="height:150px"></canvas><h3>Numbers</h3>';
-  html += "<table><tr><th>Horizon</th><th>Physics NM</th><th>Base NM</th><th>+OD NM</th><th>Phys ft</th><th>Base ft</th><th>+OD ft</th></tr>";
+  html += "<table><tr><th>Horizon</th><th>Physics NM</th><th>Base NM</th><th>Flight plan NM</th><th>Phys ft</th><th>Base ft</th><th>Flight plan ft</th></tr>";
   predictions_now.forEach(function (numbers, index) {
     if (!numbers) return;
-    html += "<tr><td>" + horizons[index] + " min</td><td>" + format_number(numbers[field.physics_error_nm], 2) + "</td><td>" + format_number(numbers[field.model_error_nm], 2) + "</td><td>" + format_number(numbers[field.od_error_nm], 2) +
-      "</td><td>" + numbers[field.physics_alt_error_ft] + "</td><td>" + numbers[field.model_alt_error_ft] + "</td><td>" + (numbers[field.od_alt_error_ft] === null || numbers[field.od_alt_error_ft] === undefined ? "-" : numbers[field.od_alt_error_ft]) + "</td></tr>";
+    html += "<tr><td>" + horizons[index] + " min</td><td>" + format_number(numbers[field.physics_error_nm], 2) + "</td><td>" + format_number(numbers[field.model_error_nm], 2) + "</td><td>" + format_number(numbers[field.flight_plan_error_nm], 2) +
+      "</td><td>" + numbers[field.physics_alt_error_ft] + "</td><td>" + numbers[field.model_alt_error_ft] + "</td><td>" + (numbers[field.flight_plan_alt_error_ft] === null || numbers[field.flight_plan_alt_error_ft] === undefined ? "-" : numbers[field.flight_plan_alt_error_ft]) + "</td></tr>";
   });
   html += '</table><p class="note">NM: distance between the predicted and the real position. ft: altitude error.</p>';
   side_panel.innerHTML = html;
@@ -518,19 +518,19 @@ function update_panel() {
   for (time_s = current_time_s; time_s <= Math.min(last_time_s, current_time_s + 1200); time_s += 30) {
     point = position_at(segment, time_s); if (point) future_points.push([(time_s - current_time_s) / 60, point.alt]);
   }
-  var physics_points = [[0, position.alt]], model_points = [[0, position.alt]], od_points = [[0, position.alt]];
-  var labels = [], physics_errors = [], model_errors = [], od_errors = [];
+  var physics_points = [[0, position.alt]], model_points = [[0, position.alt]], fp_points = [[0, position.alt]];
+  var labels = [], physics_errors = [], model_errors = [], fp_errors = [];
   predictions_now.forEach(function (numbers, index) {
     if (!numbers) return;
     physics_points.push([horizons[index], numbers[field.physics_alt]]);
     model_points.push([horizons[index], numbers[field.model_alt]]);
-    if (numbers[field.od_alt] !== null && numbers[field.od_alt] !== undefined) od_points.push([horizons[index], numbers[field.od_alt]]);
+    if (numbers[field.flight_plan_alt] !== null && numbers[field.flight_plan_alt] !== undefined) fp_points.push([horizons[index], numbers[field.flight_plan_alt]]);
     labels.push(horizons[index] + "m");
     physics_errors.push(numbers[field.physics_error_nm]);
     model_errors.push(numbers[field.model_error_nm]);
-    od_errors.push(numbers[field.od_error_nm]);
+    fp_errors.push(numbers[field.flight_plan_error_nm]);
   });
-  var all_altitudes = past_points.concat(future_points).concat(physics_points).concat(model_points).concat(od_points).map(function (item) { return item[1]; });
+  var all_altitudes = past_points.concat(future_points).concat(physics_points).concat(model_points).concat(fp_points).map(function (item) { return item[1]; });
   var lowest = Math.min.apply(null, all_altitudes), highest = Math.max.apply(null, all_altitudes);
   var padding = Math.max(200, (highest - lowest) * 0.08);
   draw_line_chart(document.getElementById("altitude_chart"), [
@@ -538,9 +538,9 @@ function update_panel() {
     { color: colors.truth, points: future_points },
     { color: colors.physics, points: physics_points, dashed: true, dots: true },
     { color: colors.model, points: model_points, dashed: true, dots: true },
-    { color: colors.od, points: od_points, dashed: true, dots: true }
+    { color: colors.flight_plan, points: fp_points, dashed: true, dots: true }
   ], -10, 20, Math.max(0, lowest - padding), highest + padding);
-  draw_bar_chart(document.getElementById("error_chart"), labels, physics_errors, model_errors, od_errors);
+  draw_bar_chart(document.getElementById("error_chart"), labels, physics_errors, model_errors, fp_errors);
 }
 
 function render() {

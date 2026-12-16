@@ -28,9 +28,12 @@ ground speed, vertical rate, track), how that state changed over the last
 position itself, which acts as a memory of routes and approaches. Training
 uses absolute-error loss, so rare extreme manoeuvres do not drag the model.
 
-With a single day of data (2025-07-15, split by aircraft), median horizontal
-error at 10 min goes from 5.2 NM with physics alone to 3.0 NM with the ML
-correction including position. At 20 min, from 19.9 NM to 9.5 NM.
+On the held-out test day (2025-07-22, model trained on 13-19 July), median
+horizontal error at 20 min is 17.70 NM with physics alone and 8.43 NM with
+the base ML correction. Adding origin/destination brought it to 7.21 NM over
+all cases and 6.49 NM on cases with a known route; the flight plan line
+(origin/destination plus airways and SID/STAR structure) replaces that line
+and is being measured.
 
 ## Data
 
@@ -58,26 +61,37 @@ python scripts\show_flight.py                 # one flight, minute by minute
 `train_residuals.py`, `compare_baselines.py` and `diagnose.py` need the full
 multi-day dataset in `data/` and say so if it is not there yet.
 
-Origin/destination ablation, one extra line against the base learning:
+Flight plan ablation, one extra line against the base learning. The purple
+flight plan line knows origin/destination plus the published route structure:
+airways, the SID of the origin and the STAR/approach of the destination.
 
 ```powershell
 python scripts\build_callsigns.py             # callsigns from the daily archives
 python scripts\fetch_routes.py --limit 9000   # origin/destination per callsign (adsbdb)
-python scripts\compare_origin_destination.py  # base vs base + origin/destination
-python scripts\build_explorer.py              # map with the purple OD line
+python scripts\compare_flight_plan.py         # base vs flight plan
+python scripts\build_explorer.py              # map with the purple flight plan line
 ```
+
+Navigation data goes in `data/navdata/`: copy `earth_fix.dat`, `earth_nav.dat`,
+`earth_awy.dat` and the `CIFP/` folder from an X-Plane installation
+(`Resources/default data/` or `Custom Data/` if you have a Navigraph or
+XPNavData update). It is git-ignored like the rest of `data/`.
 
 The callsign is the last one broadcast at or before the prediction moment and
 the route is that callsign's scheduled origin/destination, so nothing looks
 at the future of the track. The route database is today's, not a historical
-flight-plan archive, which is noise the validation days show.
+flight-plan archive, and the navigation data cycle will not be July 2025
+either; both are noise the validation days show. This is not the filed flight
+plan, which we do not have: it is the published structure the aircraft is
+probably following, inferred from origin, destination and the track so far.
 
 ## Next inputs to add
 
 In rough order of expected impact, each one kept only if it improves the
 validation days (especially p90 error, not just the median):
 
-1. Intent: origin, destination, flight plan / STAR / runway. The biggest
+1. Intent: origin, destination, flight plan / STAR / runway (done: the
+   flight plan line). The biggest
    errors at 10-20 min are turns, descents and slowdowns that only make sense
    knowing where the aircraft is going. Needs a data source beyond adsb.lol,
    and it must be information available at prediction time, never inferred

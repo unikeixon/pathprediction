@@ -21,7 +21,8 @@ from pathprediction.ingestion.airports import load_zone_airports
 from pathprediction.models.residual import (
     add_features, kinematic_features, load_models, position_features, save_models, train_models,
 )
-from pathprediction.models.origin_destination import add_origin_destination
+from pathprediction.ingestion.navigation import load_navigation_segments
+from pathprediction.models.flight_plan import add_flight_plan
 from pathprediction.models.split import split_aircraft
 from pathprediction.plots import build_flight_predictions
 from pathprediction.zone import zone_bbox
@@ -89,26 +90,29 @@ else:
     model_path.parent.mkdir(exist_ok=True)
     save_models(models, features, model_path)
 
-# Origin/destination line, when compare_origin_destination.py has trained it.
-od_models = od_features = None
+# Flight plan line, when compare_flight_plan.py has trained it.
+fp_models = fp_features = None
 route_by_segment = {}
 if multi_day:
-    od_model_path = (
+    fp_model_path = (
         data_directory / "models"
-        / f"residual_hybrid_od_train_{train_days[0]}_{train_days[-1]}.joblib"
+        / f"residual_hybrid_flight_plan_train_{train_days[0]}_{train_days[-1]}.joblib"
     )
     callsigns_path = data_directory / f"callsigns_{day}.parquet"
     routes_path = data_directory / "routes.csv"
-    if od_model_path.exists() and callsigns_path.exists() and routes_path.exists():
+    navdata_path = data_directory / "navdata" / "earth_fix.dat"
+    if fp_model_path.exists() and callsigns_path.exists() and routes_path.exists() and navdata_path.exists():
         segment_start = (
             tracks.groupby("segment_id")["time"].min().rename("segment_start").reset_index()
         )
         data = data.merge(segment_start, on="segment_id", how="left")
-        data = add_origin_destination(
-            data, pd.read_parquet(callsigns_path), pd.read_csv(routes_path)
+        airports_for_bbox, _ = load_zone_airports()
+        segments = load_navigation_segments(bbox=zone_bbox(airports_for_bbox, margin_nm=150))
+        data = add_flight_plan(
+            data, pd.read_parquet(callsigns_path), pd.read_csv(routes_path), segments
         )
-        od_models, od_features = load_models(od_model_path)
-        print("Loaded origin/destination models from", od_model_path)
+        fp_models, fp_features = load_models(fp_model_path)
+        print("Loaded flight plan models from", fp_model_path)
         for segment_id, group in data.groupby("segment_id"):
             known = group[group["callsign"].notna()]
             if not known.empty:
@@ -119,7 +123,7 @@ if multi_day:
                     "" if pd.isna(first["destination_icao"]) else str(first["destination_icao"]),
                 )
     else:
-        print("No origin/destination model yet: run compare_origin_destination.py")
+        print("No flight plan model yet: run compare_flight_plan.py")
 
 window_rows = data[
     data["icao"].isin(test_icaos) & (data["t0"] >= window_start) & (data["t0"] <= window_end)
@@ -127,12 +131,12 @@ window_rows = data[
 print("Prediction rows in the window:", len(window_rows))
 predictions = build_flight_predictions(
     window_rows, models, features, forecast_horizons, geod, hybrid_params,
-    od_models=od_models, od_features=od_features,
+    flight_plan_models=fp_models, flight_plan_features=fp_features,
 )
 
 # Per (aircraft, moment, horizon): physics lat, lon, alt, base model lat, lon, alt,
 # horizontal (NM) and altitude (ft) errors of both, then the same for the
-# origin/destination model (nulls when it is not trained), as the template expects
+# flight plan model (nulls when it is not trained), as the template expects
 predictions_by_segment = {}
 for row in predictions.itertuples(index=False):
     seconds_from_start = int((row.t0 - window_start).total_seconds())
@@ -142,10 +146,10 @@ for row in predictions.itertuples(index=False):
         round(float(row.dist_phys_nm), 2), round(float(row.dist_ml_nm), 2),
         int(abs(row.vert_phys_ft)), int(abs(row.vert_ml_ft)),
     ]
-    if od_models is not None:
+    if fp_models is not None:
         numbers += [
-            round(float(row.lat_od), 4), round(float(row.lon_od), 4), int(row.alt_od),
-            round(float(row.dist_od_nm), 2), int(abs(row.vert_od_ft)),
+            round(float(row.lat_fp), 4), round(float(row.lon_fp), 4), int(row.alt_fp),
+            round(float(row.dist_fp_nm), 2), int(abs(row.vert_fp_ft)),
         ]
     else:
         numbers += [None, None, None, None, None]
@@ -205,7 +209,7 @@ page_data = {
         f"{start_utc} UTC, {window_minutes} min window | {len(segments)} flight segments"
         + (f" | base model trained on {train_days[0]}..{train_days[-1]}, test day {day}"
            if multi_day else "")
-        + (" | purple line: base + origin/destination" if od_models is not None else "")
+        + (" | purple line: flight plan" if fp_models is not None else "")
     ),
     "airports": [{"code": a.ident, "lat": float(a.latitude_deg), "lon": float(a.longitude_deg)} for a in airports.itertuples()],
     "runways": runway_lines,
